@@ -57,6 +57,14 @@ _MATH_WORKERS = 1
 _BOX_START = re.compile(
     r"(?:\\(?:beginboxed|boxed|fbox)|(?<![A-Za-z\\])(?:boxed|fbox|oxed))\s*\{"
 )
+# What may separate the boxes of a list answer like "\boxed{24}, \boxed{25}".
+# Only list punctuation, conjunctions and spacing qualify: prose such as
+# "and then" marks a self-correction and must keep the last-box rule alone.
+_BOX_LIST_SEPARATOR = re.compile(
+    r"(?:\s|[,;]|\\\\|\\[,;:!]|\\(?:quad|qquad)(?![A-Za-z])|\band\b|\bor\b)+",
+    re.IGNORECASE,
+)
+_MAX_BOXED_LIST_ITEMS = 64
 _ANSWER_MARKER = re.compile(r"(?i)(?:final\s+answer|answer|result)\s*(?:is\b|[:=])\s*")
 _NUMBER = re.compile(
     r"[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
@@ -240,12 +248,10 @@ def _balanced_content(text: str, opening: int) -> tuple[str, int] | None:
     return None
 
 
-def _boxed_candidates(text: str) -> list[str]:
-    # Scan the whole (length-bounded) completion and keep only the most recent
-    # \boxed{...}. Capping the scan at a fixed count would take that Nth box as
-    # "last" and miss a genuine final answer placed after a flood of earlier
-    # boxes — a correctness gap and a gaming vector.
-    last: str | None = None
+def _boxed_matches(text: str) -> list[tuple[int, int, str]]:
+    # Scan the whole (length-bounded) completion for every \boxed{...}, as
+    # (start, end, content).
+    matches: list[tuple[int, int, str]] = []
     position = 0
     while True:
         match = _BOX_START.search(text, position)
@@ -255,8 +261,46 @@ def _boxed_candidates(text: str) -> list[str]:
         if parsed is None:
             position = match.end()
             continue
-        last, position = parsed
-    return [last] if last is not None else []
+        content, end = parsed
+        matches.append((match.start(), end, content))
+        position = end
+    return matches
+
+
+def _boxed_candidates(text: str) -> list[str]:
+    # Scan the whole (length-bounded) completion and keep only the most recent
+    # \boxed{...}. Capping the scan at a fixed count would take that Nth box as
+    # "last" and miss a genuine final answer placed after a flood of earlier
+    # boxes — a correctness gap and a gaming vector.
+    boxes = _boxed_matches(text)
+    return [boxes[-1][2]] if boxes else []
+
+
+def _boxed_list_candidate(text: str) -> str | None:
+    # Some models box each part of a multi-part answer separately, e.g.
+    # "\boxed{24}, \boxed{25}". When the final run of boxes is separated only
+    # by list punctuation, "and", "or" or spacing, join their contents into a
+    # single comma-separated list candidate (matching the unboxed form).
+    # Anything else between boxes — "and then", a sentence, an operator — is
+    # not a separator, so the last-box rule stands alone.
+    boxes = _boxed_matches(text)
+    if len(boxes) < 2:
+        return None
+    start = len(boxes) - 1
+    while start > 0:
+        gap = text[boxes[start - 1][1] : boxes[start][0]]
+        if not gap or _BOX_LIST_SEPARATOR.fullmatch(gap) is None:
+            break
+        start -= 1
+    items = [content.strip() for _, _, content in boxes[start:]]
+    if len(items) < 2 or len(items) > _MAX_BOXED_LIST_ITEMS:
+        return None
+    if any(not item for item in items):
+        return None
+    joined = ", ".join(items)
+    if len(joined) > _MAX_CANDIDATE_CHARS:
+        return None
+    return joined
 
 
 def _last_single_dollar_math(text: str) -> str | None:
@@ -324,14 +368,24 @@ def _append_candidate(candidates: list[str], candidate: str | None) -> None:
 
 
 def _answer_candidates(text: str) -> list[str]:
+    candidates, _ = _extract_answer_candidates(text)
+    return candidates
+
+
+def _extract_answer_candidates(text: str) -> tuple[list[str], str | None]:
     text = _replace_unicode(text)
     if len(text) > _MAX_COMPLETION_CHARS:
         raise _MathLimitError("model output is too long")
 
     candidates: list[str] = []
+    boxed_list: str | None = None
     boxes = _boxed_candidates(text)
     if boxes:
         _append_candidate(candidates, boxes[-1])
+        raw_boxed_list = _boxed_list_candidate(text)
+        if raw_boxed_list is not None:
+            boxed_list = _strip_delimiters(raw_boxed_list) or None
+        _append_candidate(candidates, boxed_list)
 
     last_marker: re.Match[str] | None = None
     for match in _ANSWER_MARKER.finditer(text):
@@ -357,7 +411,7 @@ def _answer_candidates(text: str) -> list[str]:
         last_number = match.group(0)
     _append_candidate(candidates, last_number)
 
-    return candidates
+    return candidates, boxed_list
 
 
 def _target_candidates(text: str) -> list[str]:
@@ -1211,7 +1265,7 @@ def _score_answer_worker(
 
     try:
         try:
-            candidates = _answer_candidates(completion)
+            candidates, boxed_list = _extract_answer_candidates(completion)
             # Parse the answer under each target's own symbol policy (at most
             # one parse per distinct policy) so the pair shares assumptions.
             answers = {
@@ -1241,6 +1295,23 @@ def _score_answer_worker(
             if fallback is not None:
                 correct = True
                 answer = fallback
+        # A list answer split across boxes ("\boxed{24}, \boxed{25}") only
+        # counts when the joined list matches: the last box stays the primary
+        # answer, so self-corrections and single-value targets are unchanged.
+        if not correct and boxed_list is not None:
+            for policy in _target_policies(parsed_targets) or [None]:
+                try:
+                    joined = _parse_candidate(boxed_list, policy)
+                except _MathParseError:
+                    continue
+                if any(
+                    _expression_equivalent(target_value, joined, sympy)
+                    for target_value in parsed_targets
+                    if target_value.policy == policy
+                ):
+                    answer = joined
+                    correct = True
+                    break
         return _WorkerScore(
             "correct" if correct else "incorrect",
             answer.source[:_MAX_CANDIDATE_CHARS],

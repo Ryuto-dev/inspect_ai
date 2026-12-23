@@ -79,6 +79,72 @@ async def test_final_boxed_answer_survives_a_flood_of_earlier_boxes() -> None:
     assert result.value == CORRECT
 
 
+@pytest.mark.parametrize(
+    ("completion", "target"),
+    [
+        pytest.param(
+            r"\boxed{24}, \boxed{25}",
+            "24,25",
+            id="integers_comma_separated",
+        ),
+        pytest.param(
+            r"\boxed{(53, 52)}, \boxed{(19, 16)}, \boxed{(13, 8)}, \boxed{(11, 4)}",
+            "(53,52),(19,16),(13,8),(11,4)",
+            id="tuples_comma_separated",
+        ),
+        pytest.param(
+            r"\boxed{(3, 3, -4)}, \boxed{(3, -4, 3)}, \boxed{(-4, 3, 3)}",
+            "(3,3,-4),(3,-4,3),(-4,3,3)",
+            id="triples_comma_separated",
+        ),
+        pytest.param(r"\boxed{24} and \boxed{25}", "24,25", id="and_separated"),
+        pytest.param(r"\boxed{24} or \boxed{25}", "24,25", id="or_separated"),
+        pytest.param(r"\boxed{24}, and \boxed{25}", "24,25", id="comma_and_separated"),
+        pytest.param(r"\boxed{24} \boxed{25}", "24,25", id="space_separated"),
+    ],
+)
+def test_trailing_boxed_list_answer_is_joined(completion: str, target: str) -> None:
+    # A multi-part answer boxed piece by piece (issue #7525) matches the same
+    # answer written in one box: the joined list is compared as one candidate.
+    assert _score_answer(completion, (target,)).status == "correct"
+
+
+async def test_math_scorer_joins_trailing_boxed_list_answer() -> None:
+    scorer = math()
+    state = simple_task_state(
+        model_output=(
+            r"\boxed{(53, 52)}, \boxed{(19, 16)}, \boxed{(13, 8)}, \boxed{(11, 4)}"
+        )
+    )
+    result = await scorer(state, Target(["(53,52),(19,16),(13,8),(11,4)"]))
+    assert result is not None
+    assert result.value == CORRECT
+    assert result.answer == "(53, 52), (19, 16), (13, 8), (11, 4)"
+
+
+def test_boxed_list_answer_keeps_last_box_primary_and_order() -> None:
+    # The last box stays the primary answer, and the joined list keeps order.
+    assert _answer_candidates(r"\boxed{24}, \boxed{25}")[:2] == ["25", "24, 25"]
+    assert _score_answer(r"\boxed{24}, \boxed{25}", ("25",)).status == "correct"
+    assert _score_answer(r"\boxed{25}, \boxed{24}", ("24,25",)).status == "incorrect"
+
+
+@pytest.mark.parametrize(
+    "completion",
+    [
+        pytest.param(r"\boxed{10} and then \boxed{42}", id="self_correction_and_then"),
+        pytest.param(r"\boxed{10}. Then \boxed{42}", id="sentence_boundary"),
+        pytest.param(r"\boxed{10} + \boxed{42}", id="operator_between_boxes"),
+    ],
+)
+def test_boxed_boxes_separated_by_prose_are_not_joined(completion: str) -> None:
+    # Only list punctuation, conjunctions and spacing may join boxes: a
+    # self-correction or an expression keeps the last-box answer alone.
+    assert "10, 42" not in _answer_candidates(completion)
+    assert _score_answer(completion, ("10,42",)).status == "incorrect"
+    assert _score_answer(completion, ("42",)).status == "correct"
+
+
 @pytest.mark.parametrize("target", ["x=2", "2=x", "2 = y", "z = 2"])
 def test_assignment_target_matches_either_orientation(target: str) -> None:
     # Unwrapping an assignment-form target to its value side must work whether
